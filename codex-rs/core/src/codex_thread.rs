@@ -6,6 +6,7 @@ use crate::session::Codex;
 use crate::session::SessionSettingsUpdate;
 use crate::session::SteerInputError;
 use codex_features::Feature;
+use codex_model_provider_info::ModelProviderInfo;
 use codex_otel::SessionTelemetry;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
@@ -95,6 +96,7 @@ pub struct CodexThreadSettingsOverrides {
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub windows_sandbox_level: Option<WindowsSandboxLevel>,
     pub model: Option<String>,
+    pub model_provider: Option<(String, ModelProviderInfo)>,
     pub effort: Option<Option<ReasoningEffort>>,
     pub summary: Option<ReasoningSummary>,
     pub service_tier: Option<Option<String>>,
@@ -268,6 +270,16 @@ impl CodexThread {
         self.codex.session.preview_settings(&updates).await
     }
 
+    /// Apply persistent thread settings overrides immediately.
+    pub async fn apply_thread_settings_overrides(
+        &self,
+        overrides: CodexThreadSettingsOverrides,
+    ) -> ConstraintResult<ThreadConfigSnapshot> {
+        let updates = self.thread_settings_update(overrides).await;
+        self.codex.session.update_settings(updates).await?;
+        Ok(self.config_snapshot().await)
+    }
+
     async fn thread_settings_update(
         &self,
         overrides: CodexThreadSettingsOverrides,
@@ -283,6 +295,7 @@ impl CodexThread {
             active_permission_profile,
             windows_sandbox_level,
             model,
+            model_provider,
             effort,
             summary,
             service_tier,
@@ -309,6 +322,7 @@ impl CodexThread {
             permission_profile,
             active_permission_profile,
             windows_sandbox_level,
+            model_provider,
             collaboration_mode: Some(collaboration_mode),
             reasoning_summary: summary,
             service_tier,

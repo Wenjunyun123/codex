@@ -14,6 +14,7 @@ use app_test_support::test_absolute_path;
 use app_test_support::to_response;
 use app_test_support::write_chatgpt_auth;
 use chrono::Utc;
+use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::CommandExecutionApprovalDecision;
@@ -2346,7 +2347,7 @@ async fn thread_resume_rejects_mismatched_path_for_running_thread_id() -> Result
 }
 
 #[tokio::test]
-async fn thread_resume_rejoins_running_thread_even_with_override_mismatch() -> Result<()> {
+async fn thread_resume_applies_overrides_to_running_thread() -> Result<()> {
     let server = responses::start_mock_server().await;
     let first_response = responses::sse_response(responses::sse(vec![
         responses::ev_response_created("resp-1"),
@@ -2423,11 +2424,15 @@ async fn thread_resume_rejoins_running_thread_even_with_override_mismatch() -> R
     )
     .await??;
 
+    let resume_cwd = test_absolute_path("/");
     let resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: thread.id.clone(),
-            model: Some("not-the-running-model".to_string()),
-            cwd: Some("/tmp".to_string()),
+            model: Some("mock-model-3".to_string()),
+            model_provider: Some("mock_provider".to_string()),
+            cwd: Some(resume_cwd.to_string_lossy().into_owned()),
+            approval_policy: Some(AskForApproval::OnRequest),
+            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
             ..Default::default()
         })
         .await?;
@@ -2436,9 +2441,20 @@ async fn thread_resume_rejoins_running_thread_even_with_override_mismatch() -> R
         primary.read_stream_until_response_message(RequestId::Integer(resume_id)),
     )
     .await??;
-    let ThreadResumeResponse { thread, model, .. } =
-        to_response::<ThreadResumeResponse>(resume_resp)?;
-    assert_eq!(model, "gpt-5.4");
+    let ThreadResumeResponse {
+        thread,
+        model,
+        model_provider,
+        cwd,
+        approval_policy,
+        approvals_reviewer,
+        ..
+    } = to_response::<ThreadResumeResponse>(resume_resp)?;
+    assert_eq!(model, "mock-model-3");
+    assert_eq!(model_provider, "mock_provider");
+    assert_eq!(cwd, resume_cwd);
+    assert_eq!(approval_policy, AskForApproval::OnRequest);
+    assert_eq!(approvals_reviewer, ApprovalsReviewer::AutoReview);
     // The running-thread resume response is queued onto the thread listener task.
     // If the in-flight turn completes before that queued command runs, the response
     // can legitimately observe the thread as idle.
@@ -2453,6 +2469,198 @@ async fn thread_resume_rejoins_running_thread_even_with_override_mismatch() -> R
         primary.read_stream_until_notification_message("turn/completed"),
     )
     .await??;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_resume_goal_continuation_uses_running_thread_overrides() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let seed_response = responses::sse_response(responses::sse(vec![
+        responses::ev_response_created("resp-1"),
+        responses::ev_assistant_message("msg-1", "Seeded"),
+        responses::ev_completed("resp-1"),
+    ]));
+    let running_response = responses::sse_response(responses::sse(vec![
+        responses::ev_response_created("resp-2"),
+        responses::ev_assistant_message("msg-2", "Done"),
+        responses::ev_completed("resp-2"),
+    ]))
+    .set_delay(std::time::Duration::from_secs(2));
+    let continuation_response = responses::sse_response(responses::sse(vec![
+        responses::ev_response_created("resp-3"),
+        responses::ev_function_call(
+            "call-complete-goal",
+            "update_goal",
+            r#"{"status":"complete"}"#,
+        ),
+        responses::ev_completed("resp-3"),
+    ]));
+    let continuation_follow_up_response = responses::sse_response(responses::sse(vec![
+        responses::ev_response_created("resp-4"),
+        responses::ev_assistant_message("msg-4", "Goal complete."),
+        responses::ev_completed("resp-4"),
+    ]));
+    let response_mock = responses::mount_response_sequence(
+        &server,
+        vec![
+            seed_response,
+            running_response,
+            continuation_response,
+            continuation_follow_up_response,
+        ],
+    )
+    .await;
+    let codex_home = TempDir::new()?;
+    create_config_toml(codex_home.path(), &server.uri())?;
+    let config_path = codex_home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path)?;
+    std::fs::write(
+        &config_path,
+        config.replace("personality = true\n", "personality = true\ngoals = true\n"),
+    )?;
+
+    let mut primary = McpProcess::new_without_managed_config(codex_home.path()).await?;
+    timeout(DEFAULT_READ_TIMEOUT, primary.initialize()).await??;
+
+    let start_id = primary
+        .send_thread_start_request(ThreadStartParams {
+            model: Some("gpt-5.4".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let start_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_response_message(RequestId::Integer(start_id)),
+    )
+    .await??;
+    let ThreadStartResponse { thread, .. } = to_response::<ThreadStartResponse>(start_resp)?;
+
+    let seed_turn_id = primary
+        .send_turn_start_request(TurnStartParams {
+            thread_id: thread.id.clone(),
+            input: vec![UserInput::Text {
+                text: "seed history".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_response_message(RequestId::Integer(seed_turn_id)),
+    )
+    .await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+    primary.clear_message_buffer();
+
+    let running_turn_id = primary
+        .send_turn_start_request(TurnStartParams {
+            thread_id: thread.id.clone(),
+            input: vec![UserInput::Text {
+                text: "keep running".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_response_message(RequestId::Integer(running_turn_id)),
+    )
+    .await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_notification_message("turn/started"),
+    )
+    .await??;
+
+    let goal_id = primary
+        .send_raw_request(
+            "thread/goal/set",
+            Some(json!({
+                "threadId": thread.id,
+                "objective": "keep polishing",
+                "status": "active",
+            })),
+        )
+        .await?;
+    let goal_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_response_message(RequestId::Integer(goal_id)),
+    )
+    .await??;
+    let _goal: ThreadGoalSetResponse = to_response(goal_resp)?;
+
+    let resume_id = primary
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread.id.clone(),
+            model: Some("mock-model-3".to_string()),
+            approval_policy: Some(AskForApproval::OnRequest),
+            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+            ..Default::default()
+        })
+        .await?;
+    let resume_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_response_message(RequestId::Integer(resume_id)),
+    )
+    .await??;
+    let ThreadResumeResponse {
+        model,
+        approval_policy,
+        approvals_reviewer,
+        ..
+    } = to_response::<ThreadResumeResponse>(resume_resp)?;
+    assert_eq!(model, "mock-model-3");
+    assert_eq!(approval_policy, AskForApproval::OnRequest);
+    assert_eq!(approvals_reviewer, ApprovalsReviewer::AutoReview);
+
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_notification_message("turn/started"),
+    )
+    .await??;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+    wait_for_responses_request_count(&server, 4).await?;
+
+    let continuation_request = response_mock
+        .requests()
+        .into_iter()
+        .find(|request| request.body_contains_text("<goal_context>"))
+        .expect("expected automatic goal continuation request");
+    let body = continuation_request.body_json();
+    assert_eq!(body["model"].as_str(), Some("mock-model-3"));
+    let developer_texts = continuation_request.message_input_texts("developer");
+    let permissions_texts = developer_texts
+        .iter()
+        .filter(|text| text.contains("<permissions instructions>"))
+        .collect::<Vec<_>>();
+    assert!(
+        !permissions_texts.is_empty(),
+        "expected permissions developer instructions in goal continuation request, got {developer_texts:?}"
+    );
+    assert!(
+        permissions_texts.iter().any(|text| {
+            text.contains("## How to request escalation")
+                && text.contains("`approvals_reviewer` is `auto_review`")
+                && !text.contains("Approval policy is currently never")
+        }),
+        "expected an updated on-request auto-review permissions block, got {permissions_texts:?}"
+    );
 
     Ok(())
 }

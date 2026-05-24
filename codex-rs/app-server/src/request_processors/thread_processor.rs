@@ -150,6 +150,21 @@ fn collect_resume_override_mismatches(
     mismatch_details
 }
 
+fn resolve_runtime_workspace_roots(
+    workspace_roots: Vec<PathBuf>,
+    base_cwd: &AbsolutePathBuf,
+) -> Vec<AbsolutePathBuf> {
+    // Keep running-thread resume normalization aligned with thread/settings/update.
+    let mut resolved_roots = Vec::new();
+    for path in workspace_roots {
+        let root = AbsolutePathBuf::resolve_path_against_base(path, base_cwd.as_path());
+        if !resolved_roots.iter().any(|existing| existing == &root) {
+            resolved_roots.push(root);
+        }
+    }
+    resolved_roots
+}
+
 fn merge_persisted_resume_metadata(
     request_overrides: &mut Option<HashMap<String, serde_json::Value>>,
     typesafe_overrides: &mut ConfigOverrides,
@@ -2837,11 +2852,14 @@ impl ThreadRequestProcessor {
             )
             .await?;
 
+            self.apply_running_thread_resume_settings(existing_thread.as_ref(), params)
+                .await?;
+
             let config_snapshot = existing_thread.config_snapshot().await;
             let mismatch_details = collect_resume_override_mismatches(params, &config_snapshot);
             if !mismatch_details.is_empty() {
                 tracing::warn!(
-                    "thread/resume overrides ignored for running thread {}: {}",
+                    "thread/resume overrides did not match running thread {} after apply: {}",
                     existing_thread_id,
                     mismatch_details.join("; ")
                 );
@@ -2895,6 +2913,183 @@ impl ThreadRequestProcessor {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    async fn apply_running_thread_resume_settings(
+        &self,
+        thread: &CodexThread,
+        params: &ThreadResumeParams,
+    ) -> Result<(), JSONRPCErrorError> {
+        let overrides = self
+            .build_running_thread_resume_settings_overrides(thread, params)
+            .await?;
+        let Some(overrides) = overrides else {
+            return Ok(());
+        };
+
+        thread
+            .apply_thread_settings_overrides(overrides)
+            .await
+            .map_err(|err| invalid_request(format!("invalid thread settings override: {err}")))?;
+        Ok(())
+    }
+
+    async fn build_running_thread_resume_settings_overrides(
+        &self,
+        thread: &CodexThread,
+        params: &ThreadResumeParams,
+    ) -> Result<Option<CodexThreadSettingsOverrides>, JSONRPCErrorError> {
+        let ThreadResumeParams {
+            model,
+            model_provider,
+            service_tier,
+            cwd,
+            runtime_workspace_roots,
+            approval_policy,
+            approvals_reviewer,
+            sandbox,
+            permissions,
+            personality,
+            config: _,
+            ..
+        } = params;
+
+        if sandbox.is_some() && permissions.is_some() {
+            return Err(invalid_request(
+                "`permissions` cannot be combined with `sandbox`",
+            ));
+        }
+        let has_any_overrides = model.is_some()
+            || model_provider.is_some()
+            || service_tier.is_some()
+            || cwd.is_some()
+            || runtime_workspace_roots.is_some()
+            || approval_policy.is_some()
+            || approvals_reviewer.is_some()
+            || sandbox.is_some()
+            || permissions.is_some()
+            || personality.is_some();
+        if !has_any_overrides {
+            return Ok(None);
+        }
+
+        let snapshot =
+            if sandbox.is_some() || permissions.is_some() || runtime_workspace_roots.is_some() {
+                Some(thread.config_snapshot().await)
+            } else {
+                None
+            };
+
+        let cwd_path = cwd.as_ref().map(PathBuf::from);
+        let runtime_workspace_roots_request = runtime_workspace_roots.clone();
+        let workspace_roots = if let Some(workspace_roots) = runtime_workspace_roots_request.clone()
+        {
+            let Some(snapshot) = snapshot.as_ref() else {
+                return Err(internal_error(
+                    "thread/resume runtime workspace roots missing thread snapshot",
+                ));
+            };
+            let base_cwd = cwd_path
+                .as_ref()
+                .map(|cwd| AbsolutePathBuf::resolve_path_against_base(cwd, snapshot.cwd.as_path()))
+                .unwrap_or_else(|| snapshot.cwd.clone());
+            Some(resolve_runtime_workspace_roots(workspace_roots, &base_cwd))
+        } else {
+            None
+        };
+
+        let (permission_profile, active_permission_profile, profile_workspace_roots) =
+            if sandbox.is_some() || permissions.is_some() {
+                let Some(snapshot) = snapshot.as_ref() else {
+                    return Err(internal_error(
+                        "thread/resume permissions selection missing thread snapshot",
+                    ));
+                };
+                let overrides = ConfigOverrides {
+                    cwd: cwd_path.clone(),
+                    workspace_roots: Some(runtime_workspace_roots_request.clone().unwrap_or_else(
+                        || {
+                            snapshot
+                                .workspace_roots
+                                .iter()
+                                .map(AbsolutePathBuf::to_path_buf)
+                                .collect()
+                        },
+                    )),
+                    default_permissions: permissions.clone(),
+                    sandbox_mode: sandbox.map(|mode| mode.to_core()),
+                    codex_linux_sandbox_exe: self.arg0_paths.codex_linux_sandbox_exe.clone(),
+                    main_execve_wrapper_exe: self.arg0_paths.main_execve_wrapper_exe.clone(),
+                    ..Default::default()
+                };
+                let config = self
+                    .config_manager
+                    .load_for_cwd(
+                        /*request_overrides*/ None,
+                        overrides,
+                        Some(snapshot.cwd.to_path_buf()),
+                    )
+                    .await
+                    .map_err(|err| config_load_error(&err))?;
+                if let Some(warning) = config.startup_warnings.iter().find(|warning| {
+                    warning.contains("Configured value for `permission_profile` is disallowed")
+                }) {
+                    return Err(invalid_request(format!(
+                        "invalid thread settings override: {warning}"
+                    )));
+                }
+                (
+                    Some(config.permissions.permission_profile().clone()),
+                    config.permissions.active_permission_profile(),
+                    Some(config.permissions.profile_workspace_roots().to_vec()),
+                )
+            } else {
+                (None, None, None)
+            };
+        let resolved_model_provider = if let Some(provider_id) = model_provider.as_ref() {
+            let config = thread.config().await;
+            let provider = config
+                .model_providers
+                .get(provider_id)
+                .cloned()
+                .ok_or_else(|| {
+                    config_load_error(&std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("Model provider `{provider_id}` not found"),
+                    ))
+                })?;
+            Some((provider_id.clone(), provider))
+        } else {
+            None
+        };
+
+        let overrides = CodexThreadSettingsOverrides {
+            cwd: cwd_path,
+            workspace_roots,
+            profile_workspace_roots,
+            approval_policy: approval_policy
+                .as_ref()
+                .map(|approval_policy| approval_policy.to_core()),
+            approvals_reviewer: approvals_reviewer.map(|reviewer| reviewer.to_core()),
+            sandbox_policy: None,
+            permission_profile,
+            active_permission_profile,
+            windows_sandbox_level: None,
+            model: model.clone(),
+            model_provider: resolved_model_provider,
+            effort: None,
+            summary: None,
+            service_tier: service_tier.clone(),
+            collaboration_mode: None,
+            personality: *personality,
+        };
+
+        thread
+            .preview_thread_settings_overrides(overrides.clone())
+            .await
+            .map_err(|err| invalid_request(format!("invalid thread settings override: {err}")))?;
+
+        Ok(Some(overrides))
     }
 
     async fn resume_thread_from_history(

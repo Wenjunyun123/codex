@@ -597,6 +597,7 @@ impl TurnRequestProcessor {
                     profile_workspace_roots: profile_workspace_roots.clone(),
                     windows_sandbox_level: None,
                     model: model.clone(),
+                    model_provider: None,
                     effort,
                     summary,
                     service_tier: service_tier.clone(),
